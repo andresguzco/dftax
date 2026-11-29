@@ -70,7 +70,7 @@ def _density(n):
 ])
 def test_gdf_coulomb_matches_pyscf(name, auxname):
     import basis_set_exchange as bse
-    from pyscf.pbc import df, gto
+    from pyscf.pbc import df, dft, gto
 
     from dftax.pbc.gdf import gdf_coulomb, gdf_tensors, plan_gdf
 
@@ -78,7 +78,7 @@ def test_gdf_coulomb_matches_pyscf(name, auxname):
     mydf = df.GDF(cell)
     mydf.auxbasis = {"C": gto.basis.parse(
         bse.get_basis(auxname, elements=["C"], fmt="nwchem", header=False))}
-    D = _density(cell.nao)
+    D = np.asarray(dft.RKS(cell).get_init_guess(key="minao")).reshape(cell.nao, cell.nao)
     ref = np.asarray(mydf.get_jk(D, with_k=False)[0]).reshape(cell.nao, cell.nao)
     b = _basis(name)
     x = build_basis_data(["C", "C"], COORDS, auxname, spherical=True)

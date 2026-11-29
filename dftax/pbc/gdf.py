@@ -127,9 +127,6 @@ class GDFPlan(eqx.Module):
     omega: float = eqx.field(static=True)
 
 
-_LEVELS = (1.0, 0.7, 0.5, 0.35)
-
-
 def _subset(c: PairClass, sel, nprim, sh) -> PairClass:
     ra, rb = np.asarray(c.ra)[sel], np.asarray(c.rb)[sel]
     take = lambda x: jnp.asarray(np.asarray(x)[sel])
@@ -154,12 +151,13 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
     nao_c, naux_c = int(row0[-1] + ncomp[-1]), int(rowx[-1] + ncx[-1])
     sh = _shell_of(row0, ncomp, nao_c)
     shx = _shell_of(rowx, ncx, naux_c)
-    pair_compact = (amax[sh][:, None] + amax[sh][None, :]) > smooth
+    big = amax > smooth
+    pair_compact = big[sh][:, None] | big[sh][None, :]
     aux_compact = xmax[shx] > smooth
 
     T = np.asarray(pairs.images) @ a
     cx = [s for s in range(len(lx)) if xmax[s] > smooth]
-    pmin_all = 2.0 * amin.min()
+    pmin_all = (amin[big].min() if big.any() else amin.min()) + amin.min()
     qmin_all = min((xmin[s] for s in cx), default=1.0)
     pool_r = (float(np.linalg.norm(coords, axis=1).max())
               + float(np.linalg.norm(T, axis=1).max())
@@ -167,44 +165,49 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
     cand = lattice_images(a, pool_r + float(np.linalg.norm(cenx, axis=1).max()))
 
     ang_x = np.asarray(aux.angular)
+    cxa = np.array(cx, dtype=int)
     groups, gpos = [], []
     for l in sorted({int(lx[s]) for s in cx}):
-        shells = [s for s in cx if lx[s] == l]
-        ent = [(s, n) for s in shells for n in cand
-               if np.linalg.norm(cenx[s] + n @ a) <= pool_r]
+        shells = cxa[lx[cxa] == l]
+        P = cenx[shells][:, None, :] + (cand @ a)[None, :, :]
+        si, ni = np.nonzero(np.linalg.norm(P, axis=-1) <= pool_r)
+        s = shells[si]
         r0 = int(rowx[shells[0]])
         groups.append(AuxGroup(
-            rows=jnp.asarray([rowx[s] for s, _ in ent] + [naux_c], dtype=jnp.int32),
-            images=jnp.asarray(np.array([n for _, n in ent] + [np.zeros(3)],
-                                        dtype=np.float64)),
+            rows=jnp.asarray(np.append(rowx[s], naux_c), dtype=jnp.int32),
+            images=jnp.asarray(np.concatenate([cand[ni], np.zeros((1, 3))]).astype(np.float64)),
             lc=l, angc=tuple(map(tuple, ang_x[r0:r0 + ncx[shells[0]]].tolist())),
-            npc=int(max(np.count_nonzero(expx[s]) for s in shells))))
-        gpos.append((np.array([cenx[s] + n @ a for s, n in ent]),
-                     np.array([xmin[s] for s, _ in ent])))
+            npc=int(np.count_nonzero(expx[shells], axis=1).max())))
+        gpos.append((P[si, ni], xmin[s]))
 
     b = 2.0 * np.pi * np.linalg.inv(a).T
     scale = 2.0 * np.sqrt(_TAIL * _TAIL + 2.0)
-    g = lattice_images(b, scale * max(omega, np.sqrt(smooth)))
+    w2 = omega * omega
+    needs = []
+    for c in pairs.classes:
+        sa, sb = sh[np.asarray(c.ra)], sh[np.asarray(c.rb)]
+        pmax = amax[sa] + amax[sb]
+        comp = big[sa] | big[sb]
+        needs.append((comp, scale * np.sqrt(np.where(
+            comp, np.maximum(w2 * pmax / (w2 + pmax), smooth * pmax / (smooth + pmax)),
+            pmax))))
+    gmax = max([scale * max(omega, np.sqrt(smooth))] + [float(n.max()) for _, n in needs])
+    g = lattice_images(b, gmax)
     half = (g[:, 0] > 0) | ((g[:, 0] == 0) & ((g[:, 1] > 0)
                                               | ((g[:, 1] == 0) & (g[:, 2] > 0))))
     g = g[half]
     gn = np.linalg.norm(g @ b, axis=1)
     order = np.argsort(gn, kind="stable")
     g, gn = g[order], gn[order]
-    levels = np.array(sorted({max(1, int(np.searchsorted(gn, gn[-1] * f, side="right")))
-                              for f in _LEVELS}))
+    levels = np.array(sorted({max(1, int(np.searchsorted(gn, gmax * 2.0 ** (-k / 2),
+                                                         side="right")))
+                              for k in range(6)}))
 
     images = np.asarray(pairs.images)
-    w2 = omega * omega
     ft, sr = [], []
-    for c in pairs.classes:
+    for c, (comp, need) in zip(pairs.classes, needs):
         ra, rb, t, wt = (np.asarray(x) for x in (c.ra, c.rb, c.img, c.weight))
         sa, sb = sh[ra], sh[rb]
-        pmax = amax[sa] + amax[sb]
-        comp = pmax > smooth
-        need = scale * np.where(
-            comp, np.sqrt(np.maximum(w2 * pmax / (w2 + pmax), smooth * pmax / (smooth + pmax))),
-            np.sqrt(pmax))
         cnt = np.searchsorted(gn, need, side="right")
         lev = levels[np.minimum(np.searchsorted(levels, cnt), len(levels) - 1)]
         for flag in (True, False):
@@ -237,27 +240,31 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
                 sr.append(SRJob(pairs=sub, pair=jnp.asarray(pi, dtype=jnp.int32),
                                 entry=jnp.asarray(ei, dtype=jnp.int32), group=gi))
 
-    by_l = {}
-    for s1 in cx:
-        for s2 in cx:
-            r = _reach(xmin[s1] * xmin[s2] / (xmin[s1] + xmin[s2]), omega)
-            d = cenx[s1] - cenx[s2]
-            for n in lattice_images(a, r + float(np.linalg.norm(d))):
-                if np.linalg.norm(d - n @ a) <= r:
-                    by_l.setdefault((int(lx[s1]), int(lx[s2])), []).append(
-                        (rowx[s1], rowx[s2], n, s1, s2))
     aux_pairs = []
-    for (l1, l2), ent in sorted(by_l.items()):
-        s1, s2 = ent[0][3], ent[0][4]
-        aux_pairs.append(AuxPairClass(
-            r1=jnp.asarray([e[0] for e in ent], dtype=jnp.int32),
-            r2=jnp.asarray([e[1] for e in ent], dtype=jnp.int32),
-            images=jnp.asarray(np.array([e[2] for e in ent], dtype=np.float64)),
-            l1=l1, l2=l2,
-            ang1=tuple(map(tuple, ang_x[rowx[s1]:rowx[s1] + ncx[s1]].tolist())),
-            ang2=tuple(map(tuple, ang_x[rowx[s2]:rowx[s2] + ncx[s2]].tolist())),
-            np1=int(max(np.count_nonzero(expx[e[3]]) for e in ent)),
-            np2=int(max(np.count_nonzero(expx[e[4]]) for e in ent))))
+    if cx:
+        xm = xmin[cxa]
+        R = _reach(xm[:, None] * xm[None, :] / (xm[:, None] + xm[None, :]), omega)
+        D = cenx[cxa][:, None, :] - cenx[cxa][None, :, :]
+        nall = lattice_images(a, float(R.max() + np.linalg.norm(D, axis=-1).max()))
+        Tn = nall @ a
+        hits = []
+        for b0 in range(0, len(cxa), 32):
+            d = np.linalg.norm(D[b0:b0 + 32, :, None, :] - Tn[None, None], axis=-1)
+            i1, i2, ii = np.nonzero(d <= R[b0:b0 + 32, :, None])
+            hits.append((cxa[i1 + b0], cxa[i2], ii))
+        s1, s2, ii = (np.concatenate(x) for x in zip(*hits))
+        for l1, l2 in sorted(set(zip(lx[s1].tolist(), lx[s2].tolist()))):
+            m = (lx[s1] == l1) & (lx[s2] == l2)
+            e1, e2 = s1[m], s2[m]
+            aux_pairs.append(AuxPairClass(
+                r1=jnp.asarray(rowx[e1], dtype=jnp.int32),
+                r2=jnp.asarray(rowx[e2], dtype=jnp.int32),
+                images=jnp.asarray(nall[ii[m]].astype(np.float64)),
+                l1=int(l1), l2=int(l2),
+                ang1=tuple(map(tuple, ang_x[rowx[e1[0]]:rowx[e1[0]] + ncx[e1[0]]].tolist())),
+                ang2=tuple(map(tuple, ang_x[rowx[e2[0]]:rowx[e2[0]] + ncx[e2[0]]].tolist())),
+                np1=int(np.count_nonzero(expx[e1], axis=1).max()),
+                np2=int(np.count_nonzero(expx[e2], axis=1).max())))
 
     return GDFPlan(
         pairs=pairs, smap=smap, xmap=xmap, ft=tuple(ft), sr=tuple(sr),

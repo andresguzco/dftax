@@ -402,7 +402,7 @@ def _boys_ladder(mt: int, T):
     return jnp.stack(cols)
 
 
-def _hermite_table(rho, RPC, mt, omega=None):
+def _hermite_table(rho, RPC, mt, omega=None, short_range=False):
     T = rho * jnp.sum(RPC ** 2)
     neg2rho = -2.0 * rho
     if omega is None:
@@ -411,6 +411,8 @@ def _hermite_table(rho, RPC, mt, omega=None):
         s = (omega * omega) / (omega * omega + rho)
         ladder = _boys_ladder(mt, s * T)
         base = jnp.stack([s ** (m + 0.5) * ladder[m] for m in range(mt)])
+        if short_range:
+            base = _boys_ladder(mt, T) - base
     powers = jnp.stack([neg2rho ** m for m in range(mt)])
     idx = jnp.arange(mt - 1)
     zrow = jnp.zeros((1,))
@@ -434,7 +436,8 @@ def _hermite_table(rho, RPC, mt, omega=None):
     return lax.fori_loop(0, mt - 1, _level, Rp0)
 
 
-def _make_class_kernel(la, lb, lc, anga, angb, angc, omega=None):
+def _make_class_kernel(la, lb, lc, anga, angb, angc, omega=None,
+                       short_range=False):
     mt = max(la + lb + lc + 1, 2)
     conv = np.zeros((mt, mt, mt))
     for t in range(mt):
@@ -461,7 +464,7 @@ def _make_class_kernel(la, lb, lc, anga, angb, angc, omega=None):
                 rho = safe * safec / (safe + safec)
                 pref = (K * 2.0 * jnp.pi ** 2.5
                         / (safe * safec * jnp.sqrt(safe + safec)))
-                R = _hermite_table(rho, P - C, mt, omega)
+                R = _hermite_table(rho, P - C, mt, omega, short_range)
                 Ec = _Ec_table(lc, ga, mt) * sign
                 G = [jnp.einsum("ijt,ku,tus->ijks", Et[x], Ec, conv)
                      for x in range(3)]
@@ -701,7 +704,7 @@ def overlap_kinetic_bucketed(basis, plan=None, chunk=4096):
     return S, T
 
 
-def _make_eri2c_kernel(la, lb, anga, angb, omega=None):
+def _make_eri2c_kernel(la, lb, anga, angb, omega=None, short_range=False):
     mt = max(la + lb + 1, 2)
     conv = np.zeros((mt, mt, mt))
     for t in range(mt):
@@ -722,7 +725,7 @@ def _make_eri2c_kernel(la, lb, anga, angb, omega=None):
             pref = 2.0 * jnp.pi ** 2.5 / (sa * sb * jnp.sqrt(sa + sb))
             Ea = _Ec_table(la, al, mt)
             Eb = _Ec_table(lb, be, mt) * sign
-            R = _hermite_table(rho, AB, mt, omega)
+            R = _hermite_table(rho, AB, mt, omega, short_range)
             G = jnp.einsum("it,ju,tus->ijs", Ea, Eb, conv)
             GX = G[ia[0][:, None], jb[0][None, :], :]
             GY = G[ia[1][:, None], jb[1][None, :], :]

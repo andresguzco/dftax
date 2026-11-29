@@ -106,8 +106,7 @@ def _make_sr_kernel(la, lb, anga, angb, omega):
             Et = [_E_table(la, lb, al, be, AB[x], mt) for x in range(3)]
 
             def per_charge(c, z):
-                return z * (_hermite_table(safe, P - c, mt)
-                            - _hermite_table(safe, P - c, mt, omega))
+                return z * _hermite_table(safe, P - c, mt, omega, True)
 
             R = jnp.sum(jax.vmap(per_charge)(C, q), axis=0)
             GX, GY, GZ = _gathers(la, lb, anga, angb, Et)

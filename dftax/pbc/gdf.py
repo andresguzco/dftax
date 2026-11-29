@@ -4,6 +4,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 from jaxtyping import Array
 
 from dftax.energy.gto import BasisData
@@ -11,7 +12,7 @@ from dftax.integrals.eri3c_bucketed import (
     _E_table, _Ec_table, _make_class_kernel, _make_eri2c_kernel,
 )
 from dftax.pbc.allelectron import _TAIL, _gathers, _segment_distance
-from dftax.pbc.bloch import PairPlan, _lattice_sums, _round_up, _shell_table, plan_pairs
+from dftax.pbc.bloch import PairClass, PairPlan, _lattice_sums, _shell_table, plan_pairs
 from dftax.pbc.lattice import lattice_images, volume
 from dftax.utils.vmap import vmap as chunked_vmap
 
@@ -80,20 +81,6 @@ def _apply_split(basis: BasisData, sm: SplitMap) -> BasisData:
                      angular=sm.angular, cart2sph=None, max_l=basis.max_l)
 
 
-class GDFPlan(eqx.Module):
-    pairs: PairPlan
-    smap: SplitMap
-    xmap: SplitMap
-    near: tuple
-    groups: tuple
-    aux_pairs: tuple
-    pair_compact: Array
-    aux_compact: Array
-    gvec: Array
-    aux_shells: tuple = eqx.field(static=True)
-    omega: float = eqx.field(static=True)
-
-
 def _reach(rho, omega):
     return _TAIL / (omega * np.sqrt(rho / (rho + omega * omega))) + 1.0
 
@@ -112,6 +99,46 @@ def _shell_of(row0, ncomp, n):
     return out
 
 
+class FTJob(eqx.Module):
+    pairs: PairClass
+    ng: int = eqx.field(static=True)
+    compact: bool = eqx.field(static=True)
+
+
+class SRJob(eqx.Module):
+    pairs: PairClass
+    pair: Array
+    entry: Array
+    group: int = eqx.field(static=True)
+
+
+class GDFPlan(eqx.Module):
+    pairs: PairPlan
+    smap: SplitMap
+    xmap: SplitMap
+    ft: tuple
+    sr: tuple
+    groups: tuple
+    aux_pairs: tuple
+    pair_compact: Array
+    aux_compact: Array
+    gvec: Array
+    aux_shells: tuple = eqx.field(static=True)
+    omega: float = eqx.field(static=True)
+
+
+_LEVELS = (1.0, 0.7, 0.5, 0.35)
+
+
+def _subset(c: PairClass, sel, nprim, sh) -> PairClass:
+    ra, rb = np.asarray(c.ra)[sel], np.asarray(c.rb)[sel]
+    take = lambda x: jnp.asarray(np.asarray(x)[sel])
+    return PairClass(ra=jnp.asarray(ra, dtype=jnp.int32), rb=jnp.asarray(rb, dtype=jnp.int32),
+                     img=take(c.img), weight=take(c.weight), swap=take(c.swap),
+                     anga=c.anga, angb=c.angb, npa=int(nprim[sh[ra]].max()),
+                     npb=int(nprim[sh[rb]].max()))
+
+
 def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
              smooth: float = 1.0, precision: float = 1e-12) -> GDFPlan:
     a = np.asarray(a, dtype=np.float64)
@@ -123,6 +150,7 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
     lx, rowx, ncx, cenx, expx, cmx = _shell_table(aux)
     amin, amax = _extremes(exps, cmax)
     xmin, xmax = _extremes(expx, cmx)
+    nprim = np.count_nonzero((exps > 0) & (cmax > 0), axis=1)
     nao_c, naux_c = int(row0[-1] + ncomp[-1]), int(rowx[-1] + ncx[-1])
     sh = _shell_of(row0, ncomp, nao_c)
     shx = _shell_of(rowx, ncx, naux_c)
@@ -154,30 +182,60 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
         gpos.append((np.array([cenx[s] + n @ a for s, n in ent]),
                      np.array([xmin[s] for s, _ in ent])))
 
+    b = 2.0 * np.pi * np.linalg.inv(a).T
+    scale = 2.0 * np.sqrt(_TAIL * _TAIL + 2.0)
+    g = lattice_images(b, scale * max(omega, np.sqrt(smooth)))
+    half = (g[:, 0] > 0) | ((g[:, 0] == 0) & ((g[:, 1] > 0)
+                                              | ((g[:, 1] == 0) & (g[:, 2] > 0))))
+    g = g[half]
+    gn = np.linalg.norm(g @ b, axis=1)
+    order = np.argsort(gn, kind="stable")
+    g, gn = g[order], gn[order]
+    levels = np.array(sorted({max(1, int(np.searchsorted(gn, gn[-1] * f, side="right")))
+                              for f in _LEVELS}))
+
     images = np.asarray(pairs.images)
-    near = []
+    w2 = omega * omega
+    ft, sr = [], []
     for c in pairs.classes:
-        ra, rb, t = (np.asarray(x) for x in (c.ra, c.rb, c.img))
+        ra, rb, t, wt = (np.asarray(x) for x in (c.ra, c.rb, c.img, c.weight))
         sa, sb = sh[ra], sh[rb]
-        A, B = cen[sa], cen[sb] + images[t] @ a
-        live = (amax[sa] + amax[sb]) > smooth
+        pmax = amax[sa] + amax[sb]
+        comp = pmax > smooth
+        need = scale * np.where(
+            comp, np.sqrt(np.maximum(w2 * pmax / (w2 + pmax), smooth * pmax / (smooth + pmax))),
+            np.sqrt(pmax))
+        cnt = np.searchsorted(gn, need, side="right")
+        lev = levels[np.minimum(np.searchsorted(levels, cnt), len(levels) - 1)]
+        for flag in (True, False):
+            for L in levels:
+                sel = np.nonzero((wt > 0) & (comp == flag) & (lev == L))[0]
+                if sel.size:
+                    ft.append(FTJob(pairs=_subset(c, sel, nprim, sh), ng=int(L),
+                                    compact=flag))
+
+        sel = np.nonzero((wt > 0) & comp)[0]
+        if sel.size == 0:
+            continue
+        sub = _subset(c, sel, nprim, sh)
+        sa, sb = sa[sel], sb[sel]
+        A, B = cen[sa], cen[sb] + images[t[sel]] @ a
+        lo = amin[sb] / (amax[sa] + amin[sb])
+        hi = amax[sb] / (amin[sa] + amax[sb])
+        P0, P1 = A + lo[:, None] * (B - A), A + hi[:, None] * (B - A)
         p = amin[sa] + amin[sb]
-        per_group = []
-        for pos, q in gpos:
-            lists = []
-            for p0 in range(0, len(ra), 128):
-                d = _segment_distance(pos, A[p0:p0 + 128], B[p0:p0 + 128])
-                for row, pp, ok in zip(d, p[p0:p0 + 128], live[p0:p0 + 128]):
-                    if not ok:
-                        lists.append(np.zeros(0, dtype=np.int64))
-                        continue
-                    lists.append(np.nonzero(row <= _reach(pp * q / (pp + q), omega))[0])
-            L = _round_up(max(1, max(x.size for x in lists)), 8)
-            idx = np.full((len(lists), L), len(pos), dtype=np.int32)
-            for i, x in enumerate(lists):
-                idx[i, :x.size] = x
-            per_group.append(jnp.asarray(idx))
-        near.append(tuple(per_group))
+        for gi, (pos, q) in enumerate(gpos):
+            pi, ei = [], []
+            for p0 in range(0, sel.size, 128):
+                d = _segment_distance(pos, P0[p0:p0 + 128], P1[p0:p0 + 128])
+                pc = p[p0:p0 + 128, None]
+                i, j = np.nonzero(d <= _reach(pc * q[None, :] / (pc + q[None, :]), omega))
+                pi.append(i + p0)
+                ei.append(j)
+            pi, ei = np.concatenate(pi), np.concatenate(ei)
+            if pi.size:
+                sr.append(SRJob(pairs=sub, pair=jnp.asarray(pi, dtype=jnp.int32),
+                                entry=jnp.asarray(ei, dtype=jnp.int32), group=gi))
 
     by_l = {}
     for s1 in cx:
@@ -201,13 +259,9 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
             np1=int(max(np.count_nonzero(expx[e[3]]) for e in ent)),
             np2=int(max(np.count_nonzero(expx[e[4]]) for e in ent))))
 
-    b = 2.0 * np.pi * np.linalg.inv(a).T
-    gmax = 2.0 * np.sqrt(_TAIL * _TAIL + 2.0) * max(omega, np.sqrt(smooth))
-    g = lattice_images(b, gmax)
-    g = g[np.any(g != 0, axis=1)]
     return GDFPlan(
-        pairs=pairs, smap=smap, xmap=xmap, near=tuple(near), groups=tuple(groups),
-        aux_pairs=tuple(aux_pairs),
+        pairs=pairs, smap=smap, xmap=xmap, ft=tuple(ft), sr=tuple(sr),
+        groups=tuple(groups), aux_pairs=tuple(aux_pairs),
         pair_compact=jnp.asarray(pair_compact, dtype=jnp.float64),
         aux_compact=jnp.asarray(aux_compact, dtype=jnp.float64),
         gvec=jnp.asarray(g, dtype=jnp.float64),
@@ -220,7 +274,7 @@ def _make_ft_pair_kernel(la, lb, anga, angb):
     mt = max(la + lb + 1, 2)
     anga, angb = np.asarray(anga), np.asarray(angb)
 
-    def one_pair(A, B, ea, eb, ca, cb, G, W):
+    def one_pair(A, B, ea, eb, ca, cb, G):
         AB = A - B
         G2 = jnp.sum(G * G, axis=1)
         pw = [jnp.stack([(1j * G[:, x]) ** t for t in range(mt)]) for x in range(3)]
@@ -235,11 +289,11 @@ def _make_ft_pair_kernel(la, lb, anga, angb):
             h = (jnp.einsum("abt,tg->abg", GX, pw[0])
                  * jnp.einsum("abt,tg->abg", GY, pw[1])
                  * jnp.einsum("abt,tg->abg", GZ, pw[2]))
-            env = K * (jnp.pi / safe) ** 1.5 * jnp.exp(-G2 / (4.0 * safe) + 1j * (G @ P))
-            return jnp.einsum("abg,g,wgp->wabp", h, env, W).real
+            return h * (K * (jnp.pi / safe) ** 1.5
+                        * jnp.exp(-G2 / (4.0 * safe) + 1j * (G @ P)))
 
         vals = jax.vmap(jax.vmap(per_ab, (None, 0)), (0, None))(ea, eb)
-        return jnp.einsum("ijwabp,ai,bj->wabp", vals, ca, cb)
+        return jnp.einsum("ijabg,ai,bj->abg", vals, ca, cb)
 
     return one_pair
 
@@ -265,18 +319,31 @@ def _aux_ft(aux: BasisData, shells, G):
     return jnp.concatenate(out)
 
 
+
 def _pair_args(basis, shifts, c):
     rows = c.ra[:, None] + jnp.arange(len(c.anga))[None, :]
     cols = c.rb[:, None] + jnp.arange(len(c.angb))[None, :]
     return (basis.centers[c.ra], basis.centers[c.rb] + shifts[c.img],
             basis.exponents[c.ra][:, :c.npa], basis.exponents[c.rb][:, :c.npb],
             basis.coefficients[rows][:, :, :c.npa],
-            basis.coefficients[cols][:, :, :c.npb])
+            basis.coefficients[cols][:, :, :c.npb], rows, cols, c.weight,
+            c.weight * c.swap)
+
+
+def _scan_add(acc, step, xs, chunk):
+    n = xs[0].shape[0]
+    chunk = min(chunk, n)
+    m = -(-n // chunk) * chunk
+    live = (jnp.arange(m) < n).astype(acc.dtype)
+    xs = tuple(jnp.concatenate([x, jnp.broadcast_to(x[:1], (m - n,) + x.shape[1:])])
+               for x in xs) + (live,)
+    xs = tuple(x.reshape((m // chunk, chunk) + x.shape[1:]) for x in xs)
+    return lax.scan(lambda s, x: (step(s, *x), None), acc, xs)[0]
 
 
 @eqx.filter_jit
 def gdf_tensors(basis: BasisData, aux: BasisData, a, plan: GDFPlan,
-                chunk: int = 32):
+                chunk: int = 64, triples: int = 1024):
     a = jnp.asarray(a)
     c2s, x2s = basis.cart2sph, aux.cart2sph
     basis, aux = _apply_split(basis, plan.smap), _apply_split(aux, plan.xmap)
@@ -284,76 +351,71 @@ def gdf_tensors(basis: BasisData, aux: BasisData, a, plan: GDFPlan,
     pp = plan.pairs
     cell_volume = volume(a)
     shifts = pp.images.astype(a.dtype) @ a
-    b = 2.0 * jnp.pi * jnp.linalg.inv(a).T
-    G = plan.gvec @ b
+    G = plan.gvec @ (2.0 * jnp.pi * jnp.linalg.inv(a).T)
     G2 = jnp.sum(G * G, axis=1)
-    kern = 4.0 * jnp.pi / G2 / cell_volume
+    kern = 8.0 * jnp.pi / G2 / cell_volume
     att = jnp.exp(-G2 / (4.0 * omega * omega))
     FP = _aux_ft(aux, plan.aux_shells, G)
     q = _aux_ft(aux, plan.aux_shells, jnp.zeros((1, 3), a.dtype))[:, 0].real
     naux_c = FP.shape[0]
-    W = jnp.stack([(kern * att)[:, None] * FP.T, kern[:, None] * FP.T])
 
-    S, _ = _lattice_sums(basis, basis, shifts, pp, 4096)
-    out = jnp.zeros((2, pp.na, pp.nb, naux_c))
-    sw = jnp.zeros_like(out)
-    sr = jnp.zeros((pp.na, pp.nb, naux_c + 1))
-    sr_sw = jnp.zeros_like(sr)
+    Ws = kern[:, None] * FP.T
+    Wc = jnp.where(plan.aux_compact[None, :] > 0, att[:, None], 1.0) * Ws
+    zero = jnp.zeros((G.shape[0], 1))
+    W = {flag: (jnp.concatenate([x.real, zero], 1), jnp.concatenate([x.imag, zero], 1))
+         for flag, x in ((True, Wc), (False, Ws))}
+
+    acc = jnp.zeros((pp.na, pp.nb, naux_c + 1))
+    for job in plan.ft:
+        c = job.pairs
+        kft = _make_ft_pair_kernel(sum(c.anga[0]), sum(c.angb[0]), c.anga, c.angb)
+        Gj = G[:job.ng]
+        Wr, Wi = (x[:job.ng] for x in W[job.compact])
+
+        def step(s, A, B, ea, eb, ca, cb, r, k, w, ws, live, kft=kft, Gj=Gj, Wr=Wr, Wi=Wi):
+            F = jax.vmap(kft, in_axes=(0,) * 6 + (None,))(A, B, ea, eb, ca, cb, Gj)
+            v = (jnp.einsum("cabg,gp->cabp", F.real, Wr)
+                 - jnp.einsum("cabg,gp->cabp", F.imag, Wi))
+            s = s.at[r[:, :, None], k[:, None, :]].add(v * (w * live)[:, None, None, None])
+            return s.at[k[:, :, None], r[:, None, :]].add(
+                jnp.swapaxes(v, 1, 2) * (ws * live)[:, None, None, None])
+
+        acc = _scan_add(acc, step, _pair_args(basis, shifts, c), chunk)
+
     pad_ex = jnp.concatenate([aux.exponents, jnp.zeros((1, aux.exponents.shape[1]))])
     pad_co = jnp.concatenate([aux.coefficients, jnp.zeros((1, aux.coefficients.shape[1]))])
     pad_ce = jnp.concatenate([aux.centers, jnp.zeros((1, 3))])
-    for c, per_group in zip(pp.classes, plan.near):
-        la, lb = sum(c.anga[0]), sum(c.angb[0])
-        nca, ncb = len(c.anga), len(c.angb)
-        args = _pair_args(basis, shifts, c)
-        r = (c.ra[:, None] + jnp.arange(nca)[None, :])
-        k = (c.rb[:, None] + jnp.arange(ncb)[None, :])
-        w, ws = c.weight, c.weight * c.swap
+    for job in plan.sr:
+        c, grp = job.pairs, plan.groups[job.group]
+        k3 = _make_class_kernel(sum(c.anga[0]), sum(c.angb[0]), grp.lc, c.anga, c.angb,
+                                grp.angc, omega, True)
+        crow = jnp.minimum(grp.rows[:, None] + jnp.arange(len(grp.angc))[None, :], naux_c)
+        Cg = pad_ce[grp.rows] + grp.images @ a
+        eg = pad_ex[grp.rows][:, :grp.npc]
+        cg = pad_co[crow][:, :, :grp.npc] * (crow < naux_c)[:, :, None]
+        A, B, ea, eb, ca, cb, r, k, w, ws = _pair_args(basis, shifts, c)
 
-        ft = chunked_vmap(_make_ft_pair_kernel(la, lb, c.anga, c.angb),
-                          in_axes=(0,) * 6 + (None, None), chunk_size=chunk,
-                          checkpoint=True)(*args, G, W)
-        ri, ki = r[:, None, :, None], k[:, None, None, :]
-        wi = jnp.arange(2)[None, :, None, None]
-        out = out.at[wi, ri, ki].add(ft * w[:, None, None, None, None])
-        sw = sw.at[wi, ri, ki].add(ft * ws[:, None, None, None, None])
+        def step(s, i, e, live, k3=k3, crow=crow, Cg=Cg, eg=eg, cg=cg, A=A, B=B, ea=ea,
+                 eb=eb, ca=ca, cb=cb, r=r, k=k, w=w, ws=ws):
+            v = jax.vmap(k3)(A[i], B[i], Cg[e], ea[i], eb[i], eg[e], ca[i], cb[i], cg[e])
+            ri, ki, pe = r[i][:, :, None, None], k[i][:, None, :, None], crow[e][:, None, None, :]
+            s = s.at[ri, ki, pe].add(v * (w[i] * live)[:, None, None, None])
+            return s.at[jnp.swapaxes(ki, 1, 2), jnp.swapaxes(ri, 1, 2), pe].add(
+                jnp.swapaxes(v, 1, 2) * (ws[i] * live)[:, None, None, None])
 
-        for grp, idx in zip(plan.groups, per_group):
-            full = _make_class_kernel(la, lb, grp.lc, c.anga, c.angb, grp.angc, None)
-            erf = _make_class_kernel(la, lb, grp.lc, c.anga, c.angb, grp.angc, omega)
-            crow = jnp.minimum(grp.rows[:, None] + jnp.arange(len(grp.angc))[None, :],
-                               naux_c)
-            Cg = pad_ce[grp.rows] + grp.images @ a
-            eg = pad_ex[grp.rows][:, :grp.npc]
-            cg = pad_co[crow][:, :, :grp.npc] * (crow < naux_c)[:, :, None]
+        acc = _scan_add(acc, step, (job.pair, job.entry), triples)
 
-            def one(A, B, ea, eb, ca, cb, nb, full=full, erf=erf, Cg=Cg, eg=eg, cg=cg):
-                def tri(C, e, kk):
-                    return (full(A, B, C, ea, eb, e, ca, cb, kk)
-                            - erf(A, B, C, ea, eb, e, ca, cb, kk))
-                return jax.vmap(tri)(Cg[nb], eg[nb], cg[nb])
-
-            v = chunked_vmap(one, in_axes=(0,) * 7, chunk_size=chunk,
-                             checkpoint=True)(*args, idx)
-            p_ = crow[idx][:, :, None, None, :]
-            rr, kk = r[:, None, :, None, None], k[:, None, None, :, None]
-            sr = sr.at[rr, kk, p_].add(v * w[:, None, None, None, None])
-            sr_sw = sr_sw.at[rr, kk, p_].add(v * ws[:, None, None, None, None])
-
-    lr, full = out + jnp.transpose(sw, (0, 2, 1, 3))
-    j3c_sr = (sr + jnp.transpose(sr_sw, (1, 0, 2)))[:, :, :naux_c]
+    S, _ = _lattice_sums(basis, basis, shifts, pp, 4096)
     cc = plan.pair_compact[:, :, None] * plan.aux_compact[None, None, :]
     g0 = jnp.pi / (omega * omega * cell_volume) * S[:, :, None] * q[None, None, :]
-    j3c = cc * (j3c_sr - g0 + lr) + (1.0 - cc) * full
+    j3c = acc[:, :, :naux_c] - cc * g0
 
     j2c_sr = jnp.zeros((naux_c, naux_c))
     for c in plan.aux_pairs:
-        f2 = _make_eri2c_kernel(c.l1, c.l2, c.ang1, c.ang2, None)
-        e2 = _make_eri2c_kernel(c.l1, c.l2, c.ang1, c.ang2, omega)
         r1 = c.r1[:, None] + jnp.arange(len(c.ang1))[None, :]
         r2 = c.r2[:, None] + jnp.arange(len(c.ang2))[None, :]
-        v = chunked_vmap(lambda *x, f=f2, e=e2: f(*x) - e(*x), in_axes=(0,) * 6,
-                         chunk_size=1024)(
+        v = chunked_vmap(_make_eri2c_kernel(c.l1, c.l2, c.ang1, c.ang2, omega, True),
+                         in_axes=(0,) * 6, chunk_size=1024)(
             aux.centers[c.r1], aux.centers[c.r2] + c.images @ a,
             aux.exponents[c.r1][:, :c.np1], aux.exponents[c.r2][:, :c.np2],
             aux.coefficients[r1][:, :, :c.np1], aux.coefficients[r2][:, :, :c.np2])

@@ -68,7 +68,7 @@ def _split_map(basis: BasisData, smooth: float) -> SplitMap:
                 perm.append(p)
                 mask.append(m)
     rows = np.asarray(rows)
-    return SplitMap(rows=jnp.asarray(rows, dtype=jnp.int32),
+    return SplitMap(rows=jnp.asarray(np.asarray(rows, dtype=np.int32)),
                     perm=jnp.asarray(np.asarray(perm)),
                     mask=jnp.asarray(np.asarray(mask)),
                     angular=jnp.asarray(ang[rows]), n_src=int(ex.shape[0]))
@@ -130,14 +130,63 @@ class GDFPlan(eqx.Module):
 def _subset(c: PairClass, sel, nprim, sh) -> PairClass:
     ra, rb = np.asarray(c.ra)[sel], np.asarray(c.rb)[sel]
     take = lambda x: jnp.asarray(np.asarray(x)[sel])
-    return PairClass(ra=jnp.asarray(ra, dtype=jnp.int32), rb=jnp.asarray(rb, dtype=jnp.int32),
+    return PairClass(ra=jnp.asarray(ra), rb=jnp.asarray(rb),
                      img=take(c.img), weight=take(c.weight), swap=take(c.swap),
                      anga=c.anga, angb=c.angb, npa=int(nprim[sh[ra]].max()),
                      npb=int(nprim[sh[rb]].max()))
 
 
-def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
-             smooth: float = 1.0, precision: float = 1e-12) -> GDFPlan:
+def _morton(x, h):
+    k = np.floor((x - x.min(0)) / h).astype(np.int64)
+    code = np.zeros(len(x), dtype=np.int64)
+    for bit in range(20):
+        for d in range(3):
+            code |= ((k[:, d] >> bit) & 1) << (3 * bit + d)
+    return code
+
+
+def _short_range_jobs(segs, gpos, omega, chunk=256):
+    if not segs or not gpos:
+        return []
+    P0, P1, p = (np.concatenate([s[i] for s in segs]) for i in (1, 2, 3))
+    cls = np.concatenate([np.full(len(s[3]), i) for i, s in enumerate(segs)])
+    loc = np.concatenate([np.arange(len(s[3])) for s in segs])
+    pos = np.concatenate([g[0] for g in gpos])
+    q = np.concatenate([g[1] for g in gpos])
+    gid = np.concatenate([np.full(len(g[1]), i) for i, g in enumerate(gpos)])
+    ent = np.concatenate([np.arange(len(g[1])) for g in gpos])
+    mid, half = 0.5 * (P0 + P1), 0.5 * np.linalg.norm(P1 - P0, axis=1)
+    order = np.argsort(_morton(mid, 2.0), kind="stable")
+    hits = []
+    for k in range(0, order.size, chunk):
+        o = order[k:k + chunk]
+        c0 = 0.5 * (mid[o].min(0) + mid[o].max(0))
+        rad = float((np.linalg.norm(mid[o] - c0, axis=1) + half[o]).max())
+        pm = p[o].min()
+        near = np.nonzero(np.linalg.norm(pos - c0, axis=1)
+                          <= rad + 1e-6 + _reach(pm * q / (pm + q), omega))[0]
+        if near.size == 0:
+            continue
+        d = _segment_distance(pos[near], P0[o], P1[o])
+        pc, qn = p[o][:, None], q[near][None, :]
+        i, j = np.nonzero(d <= _reach(pc * qn / (pc + qn), omega))
+        hits.append((o[i], near[j]))
+    if not hits:
+        return []
+    gp, ge = (np.concatenate(x) for x in zip(*hits))
+    idx = np.lexsort((ent[ge], loc[gp], gid[ge], cls[gp]))
+    gp, ge = gp[idx], ge[idx]
+    key = cls[gp] * len(gpos) + gid[ge]
+    jobs = []
+    for s in np.split(np.arange(gp.size), np.flatnonzero(np.diff(key)) + 1):
+        ci, gi = int(cls[gp[s[0]]]), int(gid[ge[s[0]]])
+        jobs.append(SRJob(pairs=segs[ci][0], pair=jnp.asarray(loc[gp[s]].astype(np.int32)),
+                          entry=jnp.asarray(ent[ge[s]].astype(np.int32)), group=gi))
+    return jobs
+
+
+def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 2.0,
+             smooth: float = 2.0, precision: float = 1e-12) -> GDFPlan:
     a = np.asarray(a, dtype=np.float64)
     coords = np.asarray(coords, dtype=np.float64).reshape(-1, 3)
     smap, xmap = _split_map(basis, smooth), _split_map(aux, smooth)
@@ -174,7 +223,7 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
         s = shells[si]
         r0 = int(rowx[shells[0]])
         groups.append(AuxGroup(
-            rows=jnp.asarray(np.append(rowx[s], naux_c), dtype=jnp.int32),
+            rows=jnp.asarray(np.asarray(np.append(rowx[s], naux_c), dtype=np.int32)),
             images=jnp.asarray(np.concatenate([cand[ni], np.zeros((1, 3))]).astype(np.float64)),
             lc=l, angc=tuple(map(tuple, ang_x[r0:r0 + ncx[shells[0]]].tolist())),
             npc=int(np.count_nonzero(expx[shells], axis=1).max())))
@@ -204,7 +253,7 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
                               for k in range(6)}))
 
     images = np.asarray(pairs.images)
-    ft, sr = [], []
+    ft, segs = [], []
     for c, (comp, need) in zip(pairs.classes, needs):
         ra, rb, t, wt = (np.asarray(x) for x in (c.ra, c.rb, c.img, c.weight))
         sa, sb = sh[ra], sh[rb]
@@ -220,25 +269,13 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
         sel = np.nonzero((wt > 0) & comp)[0]
         if sel.size == 0:
             continue
-        sub = _subset(c, sel, nprim, sh)
         sa, sb = sa[sel], sb[sel]
         A, B = cen[sa], cen[sb] + images[t[sel]] @ a
         lo = amin[sb] / (amax[sa] + amin[sb])
         hi = amax[sb] / (amin[sa] + amax[sb])
-        P0, P1 = A + lo[:, None] * (B - A), A + hi[:, None] * (B - A)
-        p = amin[sa] + amin[sb]
-        for gi, (pos, q) in enumerate(gpos):
-            pi, ei = [], []
-            for p0 in range(0, sel.size, 128):
-                d = _segment_distance(pos, P0[p0:p0 + 128], P1[p0:p0 + 128])
-                pc = p[p0:p0 + 128, None]
-                i, j = np.nonzero(d <= _reach(pc * q[None, :] / (pc + q[None, :]), omega))
-                pi.append(i + p0)
-                ei.append(j)
-            pi, ei = np.concatenate(pi), np.concatenate(ei)
-            if pi.size:
-                sr.append(SRJob(pairs=sub, pair=jnp.asarray(pi, dtype=jnp.int32),
-                                entry=jnp.asarray(ei, dtype=jnp.int32), group=gi))
+        segs.append((_subset(c, sel, nprim, sh), A + lo[:, None] * (B - A),
+                     A + hi[:, None] * (B - A), amin[sa] + amin[sb]))
+    sr = _short_range_jobs(segs, gpos, omega)
 
     aux_pairs = []
     if cx:
@@ -257,8 +294,8 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
             m = (lx[s1] == l1) & (lx[s2] == l2)
             e1, e2 = s1[m], s2[m]
             aux_pairs.append(AuxPairClass(
-                r1=jnp.asarray(rowx[e1], dtype=jnp.int32),
-                r2=jnp.asarray(rowx[e2], dtype=jnp.int32),
+                r1=jnp.asarray(np.asarray(rowx[e1], dtype=np.int32)),
+                r2=jnp.asarray(np.asarray(rowx[e2], dtype=np.int32)),
                 images=jnp.asarray(nall[ii[m]].astype(np.float64)),
                 l1=int(l1), l2=int(l2),
                 ang1=tuple(map(tuple, ang_x[rowx[e1[0]]:rowx[e1[0]] + ncx[e1[0]]].tolist())),
@@ -269,9 +306,9 @@ def plan_gdf(basis: BasisData, aux: BasisData, a, coords, omega: float = 1.0,
     return GDFPlan(
         pairs=pairs, smap=smap, xmap=xmap, ft=tuple(ft), sr=tuple(sr),
         groups=tuple(groups), aux_pairs=tuple(aux_pairs),
-        pair_compact=jnp.asarray(pair_compact, dtype=jnp.float64),
-        aux_compact=jnp.asarray(aux_compact, dtype=jnp.float64),
-        gvec=jnp.asarray(g, dtype=jnp.float64),
+        pair_compact=jnp.asarray(np.asarray(pair_compact, dtype=np.float64)),
+        aux_compact=jnp.asarray(np.asarray(aux_compact, dtype=np.float64)),
+        gvec=jnp.asarray(np.asarray(g, dtype=np.float64)),
         aux_shells=tuple((int(l), int(r), int(n), tuple(map(tuple, ang_x[r:r + n].tolist())))
                          for l, r, n in zip(lx, rowx, ncx)),
         omega=float(omega))

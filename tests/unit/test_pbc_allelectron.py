@@ -100,3 +100,32 @@ def test_gdf_coulomb_is_independent_of_omega():
                                      D)) for w in (0.8, 1.2))
     print(f"max |J(0.8) - J(1.2)| {np.abs(J1 - J2).max():.2e}")
     assert np.abs(J1 - J2).max() < 1e-10 * max(1.0, np.abs(J1).max())
+
+
+@pytest.mark.pyscf
+@pytest.mark.slow
+def test_gamma_scf_matches_pyscf():
+    import basis_set_exchange as bse
+    from pyscf.pbc import dft, gto
+    from pyscf.pbc.dft import gen_grid
+
+    from dftax import KS, scf
+    from dftax.energy.xc import LDA
+    from dftax.ks.terms import df
+    from dftax.pbc import Cell, becke_cell
+
+    cell = _pyscf_cell("sto-3g")
+    mf = dft.RKS(cell).density_fit(auxbasis={"C": gto.basis.parse(
+        bse.get_basis(AUX, elements=["C"], fmt="nwchem", header=False))})
+    mf.grids = gen_grid.BeckeGrids(cell)
+    mf.grids.atom_grid = (75, 302)
+    mf.xc = "lda,vwn"
+    mf.conv_tol = 1e-11
+    e_ref = mf.kernel()
+
+    ks = KS(Cell(["C", "C"], COORDS, A, "sto-3g", pseudo=None), LDA(),
+            grid=becke_cell(75, 302), coulomb=df(auxbasis=AUX))
+    res = scf(ks, e_tol=1e-11, d_tol=1e-8)
+    print(f"e_tot {res.e_tot:.10f}, PySCF {e_ref:.10f}, diff {res.e_tot - e_ref:+.2e}")
+    assert res.converged
+    assert abs(res.e_tot - e_ref) < 1e-8

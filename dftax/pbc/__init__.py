@@ -1,5 +1,6 @@
 """Periodic boundary conditions: Kohn-Sham DFT of crystals with GTH
-pseudopotentials, in a Gaussian basis or in plane waves.
+pseudopotentials, in a Gaussian basis or in plane waves, and with all
+electrons in a Gaussian basis at the Gamma point.
 
 The shared layer: :class:`~dftax.pbc.cell.Cell`, lattice geometry
 (:mod:`dftax.pbc.lattice`), the Ewald ion-ion energy
@@ -18,6 +19,10 @@ verbs, :func:`dftax.scf` (or :func:`scf_pw`), :func:`dftax.forces` and
     res = scf_pw(cell, xc, planewaves(30.0), kpts=kmesh(4, 4, 4),
                  smearing=fermi(sigma=0.01))                  # plane waves
     F, sigma = forces(cell, xc, res), stress(cell, xc, res)
+
+    ae = Cell.from_xyz(atom, a, "pob-tzvp", pseudo=None)
+    res = scf(KS(ae, xc, grid=becke_cell(75, 302),
+                 coulomb=df(auxbasis="def2-universal-jkfit")))  # all electrons
 
 Under smearing ``e_tot`` is the free energy ``E - TS`` and the derivatives
 are those of the free energy.
@@ -44,6 +49,10 @@ __all__ = [
 from dftax.pbc.build import FFTCoulomb, Uniform, uniform  # noqa: E402
 
 __all__ += ["uniform", "Uniform", "FFTCoulomb"]
+
+from dftax.pbc.atomgrid import becke_cell  # noqa: E402
+
+__all__ += ["becke_cell"]
 
 from dftax.pbc.derivatives import cell_forces, stress  # noqa: E402
 

@@ -3,9 +3,11 @@
     python scripts/pbc/run_dftax.py si8 --ref scripts/pbc/reference/pyscf_si8_lda.json
 
 With ``--ref`` the basis, pseudopotential, functional, mesh, volume and
-rattling are taken from the reference file, so the two runs are the same
-calculation, and the differences in the total energy and in each term are
-printed. Runs on a GPU node of the allocation.
+rattling are taken from the reference file (for an all-electron reference,
+``--pseudo none``, the auxiliary basis and the Becke grid instead of the
+mesh), so the two runs are the same calculation, and the differences in the
+total energy and in each term are printed. Runs on a GPU node of the
+allocation.
 """
 
 from __future__ import annotations
@@ -34,22 +36,29 @@ def run(args) -> dict:
     import dftax
     from dftax import KS, scf
     from dftax.energy.xc import functional
-    from dftax.pbc import Cell, uniform
+    from dftax.ks.terms import df
+    from dftax.pbc import Cell, becke_cell, uniform
 
     spec = systems()[args.system]
     if args.volume_factor != 1.0:
         spec = spec.scaled(args.volume_factor)
     if args.rattle:
         spec = spec.rattled(args.rattle, seed=0)
+    ae = args.pseudo == "none"
     cell = Cell(list(spec.symbols), spec.cart * ANGSTROM_TO_BOHR,
-                spec.a * ANGSTROM_TO_BOHR, args.basis, args.pseudo)
+                spec.a * ANGSTROM_TO_BOHR, args.basis, None if ae else args.pseudo)
 
     if tuple(args.kmesh) != (1, 1, 1) or args.smearing:
         return run_k(args, cell)
 
     t0 = time.perf_counter()
-    grid = uniform(mesh=args.mesh)
-    ks = KS(cell, functional(XC[args.xc]), grid=grid)
+    if ae:
+        grid = becke_cell(*args.becke)
+        ks = KS(cell, functional(XC[args.xc]), grid=grid,
+                coulomb=df(auxbasis=args.auxbasis))
+    else:
+        grid = uniform(mesh=args.mesh)
+        ks = KS(cell, functional(XC[args.xc]), grid=grid)
     jax.block_until_ready(ks.hcore)
     t_build = time.perf_counter() - t0
 
@@ -86,7 +95,9 @@ def run(args) -> dict:
         "pseudo": args.pseudo,
         "xc": args.xc,
         "kmesh": [1, 1, 1],
-        "mesh": [int(n) for n in args.mesh],
+        "mesh": None if ae else [int(n) for n in args.mesh],
+        "auxbasis": args.auxbasis if ae else None,
+        "becke": list(args.becke) if ae else None,
         "nao": int(ks.S.shape[0]),
         "nelectron": int(ks.nelec),
         "converged": bool(res.converged),
@@ -150,6 +161,10 @@ def main():
     p.add_argument("--pseudo", default="gth-pade")
     p.add_argument("--xc", default="lda,vwn", choices=sorted(XC))
     p.add_argument("--mesh", type=int, nargs=3, default=None)
+    p.add_argument("--auxbasis", default="def2-universal-jkfit",
+                   help="all-electron cells (--pseudo none): the fitting basis")
+    p.add_argument("--becke", type=int, nargs=2, default=(75, 302),
+                   help="all-electron cells: radial and Lebedev points per atom")
     p.add_argument("--volume-factor", type=float, default=1.0)
     p.add_argument("--rattle", type=float, default=0.0)
     p.add_argument("--e-tol", type=float, default=1e-10)
@@ -173,7 +188,9 @@ def main():
                     "smearing"):
             setattr(args, key, ref[key])
         args.volume_factor = ref["volume_factor"]
-    if args.mesh is None:
+        if ref["pseudo"] == "none":
+            args.auxbasis, args.becke = ref["auxbasis"], tuple(ref["becke"])
+    if args.mesh is None and args.pseudo != "none":
         raise SystemExit("give --mesh n1 n2 n3 or a --ref to take it from")
 
     out = run(args)

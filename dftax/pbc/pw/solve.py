@@ -173,7 +173,14 @@ def scf_pw(cell: Cell, xc: XCFunctional, pw: PlaneWaves, *,
         model: the plane-wave set of an earlier result (`result.model`) to
             keep, at this cell's atoms and lattice: finite differences at a
             fixed basis, which the stress is the derivative of.
+
+    Raises:
+        NotImplementedError: an all-electron cell (``pseudo=None``).
     """
+    if cell.potentials is None:
+        raise NotImplementedError(
+            "plane waves need a pseudopotential cell; an all-electron cell "
+            "(pseudo=None) runs through KS(cell, xc).")
     smearing = getattr(smearing, "sigma", smearing) or None
     if model is None:
         kfrac, weights = kpts if kpts is not None else monkhorst_pack((1, 1, 1))

@@ -172,9 +172,7 @@ class CellAt(NamedTuple):
     held: bool = False
 
 
-def plan_cell(cell, xc, grid, spin) -> CellPlan:
-    from dftax.ks.energy import _resolve_chunk, _spin_counts
-
+def check_cell_xc(xc) -> None:
     if (float(getattr(xc, "hf_coeff", 0.0)) != 0.0
             or float(getattr(xc, "hf_coeff_lr", 0.0)) != 0.0):
         raise NotImplementedError(
@@ -184,6 +182,34 @@ def plan_cell(cell, xc, grid, spin) -> CellPlan:
     if float(getattr(xc, "nlc_b", 0.0)) != 0.0:
         raise NotImplementedError(
             "VV10 nonlocal correlation is not available for periodic cells.")
+
+
+def cell_occupations(cell, spin) -> tuple[int, tuple[int, ...]]:
+    from dftax.ks.energy import _spin_counts
+
+    nelec = int(cell.nelectron)
+    if spin is not None:
+        return nelec, _spin_counts(nelec, int(spin))
+    if cell.spin != 0:
+        return nelec, _spin_counts(nelec, cell.spin)
+    if nelec % 2 != 0:
+        raise ValueError(
+            f"nelec={nelec} is odd but the cell has spin=0; give the "
+            f"cell its actual spin (= 2S) or pass spin= explicitly."
+        )
+    return nelec, (nelec // 2,)
+
+
+def plan_cell(cell, xc, grid, spin) -> CellPlan:
+    from dftax.ks.energy import _resolve_chunk
+
+    if cell.potentials is None:
+        raise NotImplementedError(
+            "an all-electron cell (pseudo=None) runs at the Gamma point only, "
+            "through KS(cell, xc); k-points, forces and stress need a "
+            "pseudopotential cell for now."
+        )
+    check_cell_xc(xc)
     if not isinstance(grid, Uniform):
         raise TypeError(
             "a Cell needs its uniform grid: pass grid=uniform(mesh=(n1, n2, "
@@ -192,19 +218,7 @@ def plan_cell(cell, xc, grid, spin) -> CellPlan:
     mesh = grid.mesh if grid.mesh is not None else mesh_for_cutoff(
         cell.a, grid.cutoff)
 
-    nelec = int(cell.nelectron)
-    if spin is None:
-        if cell.spin == 0:
-            if nelec % 2 != 0:
-                raise ValueError(
-                    f"nelec={nelec} is odd but the cell has spin=0; give the "
-                    f"cell its actual spin (= 2S) or pass spin= explicitly."
-                )
-            nocc = (nelec // 2,)
-        else:
-            nocc = _spin_counts(nelec, cell.spin)
-    else:
-        nocc = _spin_counts(nelec, int(spin))
+    nelec, nocc = cell_occupations(cell, spin)
 
     coords = np.asarray(cell.atom_coords(), dtype=np.float64)
     basis, atom_idx = build_basis_data(

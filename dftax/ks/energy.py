@@ -446,10 +446,14 @@ class KS(eqx.Module):
             grid: the quadrature: a :func:`~dftax.grid.becke` spec (the
                 default), a ``(coords, weights)`` tuple, or a
                 :func:`~dftax.grid.points` spec. A Cell takes
-                :func:`~dftax.pbc.build.uniform`.
+                :func:`~dftax.pbc.build.uniform`; an all-electron Cell
+                (``pseudo=None``) takes :func:`~dftax.pbc.becke_cell` (the
+                default).
             coulomb: :func:`~dftax.ks.terms.df` (the default) or
                 :func:`~dftax.ks.terms.exact`; a :class:`System` defaults to
-                ``exact()``.
+                ``exact()``. An all-electron Cell takes ``df(auxbasis=...)``
+                only (periodic Gaussian density fitting; the default auxiliary
+                basis is def2-universal-jkfit), and runs at the Gamma point.
             spin: number of unpaired electrons, ``2S``. ``None`` takes the
                 system's value and solves a closed shell restricted; an
                 explicit value, 0 included, solves spin-polarized.
@@ -462,7 +466,9 @@ class KS(eqx.Module):
         Raises:
             ValueError: ``spin`` inconsistent with the number of electrons.
             NotImplementedError: ``coulomb``, ``mesh`` or ``dispersion`` with
-                a Cell.
+                a pseudopotential Cell; ``mesh``, ``dispersion`` or
+                ``exact()`` with an all-electron Cell; a hybrid functional with
+                any Cell.
 
         Example:
             ```python
@@ -484,6 +490,15 @@ class KS(eqx.Module):
 
             for name, value in cell_fields(system.plan, xc, system.coords,
                                            system.a, system.held).items():
+                setattr(self, name, value)
+            return
+        if isinstance(system, Cell) and system.potentials is None:
+            if mesh is not None or dispersion is not None:
+                raise NotImplementedError(
+                    "an all-electron Cell takes no mesh= or dispersion= yet.")
+            from dftax.pbc.aecell import build_ae_cell
+
+            for name, value in build_ae_cell(system, xc, grid, coulomb, spin).items():
                 setattr(self, name, value)
             return
         if isinstance(system, Cell):

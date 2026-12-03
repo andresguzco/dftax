@@ -7,11 +7,14 @@ from dftax.system.molecule import ANGSTROM_TO_BOHR, _parse_atom_string, symbol_t
 
 
 class Cell:
-    """Atoms in a periodic cell with GTH pseudopotentials.
+    """Atoms in a periodic cell, with GTH pseudopotentials or all electrons.
 
     Coordinates and lattice vectors (the rows of ``a``) are stored in Bohr.
-    ``spherical`` defaults to True: the GTH basis sets are defined, and used
-    by PySCF and CP2K, with spherical harmonics.
+    ``pseudo=None`` keeps every electron: the cell then runs at the Gamma
+    point with a :func:`~dftax.pbc.becke_cell` grid and density fitting
+    (see :class:`~dftax.ks.energy.KS`). ``spherical`` defaults to True: the
+    GTH basis sets are defined, and used by PySCF and CP2K, with spherical
+    harmonics.
     """
 
     def __init__(
@@ -20,7 +23,7 @@ class Cell:
         coords_bohr: np.ndarray,
         a_bohr: np.ndarray,
         basis: str,
-        pseudo: str = "gth-pade",
+        pseudo: str | None = "gth-pade",
         charge: int = 0,
         spin: int = 0,
         spherical: bool = True,
@@ -37,8 +40,10 @@ class Cell:
             raise ValueError("symbols and coords length mismatch")
         if abs(np.linalg.det(self.a)) < 1e-12:
             raise ValueError("the lattice vectors are linearly dependent")
-        by_element = {s: load_potential(pseudo, s) for s in set(self.symbols)}
-        self.potentials: list[GTHPotential] = [by_element[s] for s in self.symbols]
+        self.potentials: list[GTHPotential] | None = None
+        if pseudo is not None:
+            by_element = {s: load_potential(pseudo, s) for s in set(self.symbols)}
+            self.potentials = [by_element[s] for s in self.symbols]
         nelec = self.nelectron
         if (nelec + self.spin) % 2 != 0:
             raise ValueError(
@@ -54,7 +59,7 @@ class Cell:
         atom: str,
         a,
         basis: str,
-        pseudo: str = "gth-pade",
+        pseudo: str | None = "gth-pade",
         *,
         unit: str = "angstrom",
         charge: int = 0,
@@ -81,7 +86,10 @@ class Cell:
         return self.a
 
     def atom_charges(self) -> np.ndarray:
-        """Ionic charges: the valence charge of each atom's pseudopotential."""
+        """Ionic charges: the valence charge of each atom's pseudopotential,
+        or the atomic number for an all-electron cell."""
+        if self.potentials is None:
+            return self.atomic_numbers().astype(np.float64)
         return np.array([p.zion for p in self.potentials], dtype=np.float64)
 
     def atomic_numbers(self) -> np.ndarray:
@@ -90,8 +98,8 @@ class Cell:
 
     @property
     def nelectron(self) -> int:
-        """Valence electron count (ionic charges minus the total charge)."""
-        return int(sum(p.zion for p in self.potentials) - self.charge)
+        """Electron count: the ionic charges minus the total charge."""
+        return int(round(float(self.atom_charges().sum()))) - self.charge
 
     @property
     def volume(self) -> float:
